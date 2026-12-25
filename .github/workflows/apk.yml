@@ -1,0 +1,379 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.11.1' }
+      - name: Crear proyecto
+        run: |
+          mkdir -p 'proj/app'
+          cat > 'proj/app/build.gradle.kts' <<'FIN_ARCHIVO'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+          android {
+              namespace = "com.opti.selectivo"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.opti.selectivo"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildFeatures { compose = true; aidl = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.3")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main'
+          cat > 'proj/app/src/main/AndroidManifest.xml' <<'FIN_ARCHIVO'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+                  <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.HOME" /></intent>
+              </queries>
+              <application android:label="OptimizadorSelectivo" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true" android:exported="true" android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/aidl/com/opti/selectivo'
+          cat > 'proj/app/src/main/aidl/com/opti/selectivo/IShell.aidl' <<'FIN_ARCHIVO'
+          package com.opti.selectivo;
+          interface IShell {
+              void destroy() = 16777114;
+              String forceStop(String pkg) = 1;
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/java/com/opti/selectivo'
+          cat > 'proj/app/src/main/java/com/opti/selectivo/MainActivity.kt' <<'FIN_ARCHIVO'
+          package com.opti.selectivo
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.runtime.*
+          import rikka.shizuku.Shizuku
+
+          class MainActivity : ComponentActivity() {
+              private var tick by mutableIntStateOf(0)
+              private lateinit var engine: OptimizerEngine
+              private val onBinder = Shizuku.OnBinderReceivedListener { tick++ }
+              private val onDead = Shizuku.OnBinderDeadListener { tick++ }
+              private val onPermission = Shizuku.OnRequestPermissionResultListener { _, _ -> tick++ }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  engine = OptimizerEngine(applicationContext, WhitelistManager(applicationContext))
+                  Shizuku.addBinderReceivedListenerSticky(onBinder)
+                  Shizuku.addBinderDeadListener(onDead)
+                  Shizuku.addRequestPermissionResultListener(onPermission)
+                  setContent { MaterialTheme { MainScreen(engine, tick) { tick++ } } }
+              }
+              override fun onResume() { super.onResume(); tick++ }
+              override fun onDestroy() {
+                  Shizuku.removeBinderReceivedListener(onBinder)
+                  Shizuku.removeBinderDeadListener(onDead)
+                  Shizuku.removeRequestPermissionResultListener(onPermission)
+                  engine.close()
+                  super.onDestroy()
+              }
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/java/com/opti/selectivo'
+          cat > 'proj/app/src/main/java/com/opti/selectivo/MainScreen.kt' <<'FIN_ARCHIVO'
+          package com.opti.selectivo
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.unit.dp
+          import kotlinx.coroutines.launch
+          import rikka.shizuku.Shizuku
+
+          @Composable
+          fun MainScreen(engine: OptimizerEngine, tick: Int, refresh: () -> Unit) {
+              val access = remember(tick) { engine.access() }
+              val white = remember(tick) { engine.whitelist.all().sorted() }
+              val apps = remember(tick) { engine.targets() }
+              var selected by remember { mutableStateOf(setOf<String>()) }
+              var input by remember { mutableStateOf("") }
+              var message by remember { mutableStateOf("") }
+              var confirm by remember { mutableStateOf(false) }
+              var busy by remember { mutableStateOf(false) }
+              val scope = rememberCoroutineScope()
+              val chosen = apps.map { it.pkg }.filter { it in selected }
+
+              fun protect(pkg: String) {
+                  if (engine.whitelist.add(pkg)) { selected = selected - pkg.trim(); input = ""; refresh() }
+                  else message = "Package name no válido."
+              }
+
+              Scaffold(bottomBar = {
+                  Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                      if (message.isNotEmpty()) Text(message, maxLines = 5)
+                      Button(
+                          modifier = Modifier.fillMaxWidth(),
+                          enabled = chosen.isNotEmpty() && !busy,
+                          onClick = {
+                              if (access == Access.READY) confirm = true
+                              else { val p = chosen.first(); selected = selected - p; engine.openSettings(p) }
+                          }
+                      ) { Text(if (access == Access.READY) "Forzar detención (${chosen.size})" else "Abrir Ajustes (${chosen.size} pendientes)") }
+                  }
+              }) { pad ->
+                  LazyColumn(Modifier.padding(pad).padding(horizontal = 12.dp)) {
+                      item {
+                          Text("OptimizadorSelectivo", style = MaterialTheme.typography.headlineSmall)
+                          Text(when (access) {
+                              Access.READY -> "Shizuku listo."
+                              Access.NO_PERMISSION -> "Shizuku activo, falta permiso."
+                              Access.NOT_RUNNING -> "Shizuku no activo: solo podrás abrir Ajustes."
+                          })
+                          if (access == Access.NO_PERMISSION) OutlinedButton({ Shizuku.requestPermission(1) }) { Text("Dar permiso") }
+                          Text("Lista blanca (nunca se tocan)", style = MaterialTheme.typography.titleMedium)
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              OutlinedTextField(input, { input = it }, Modifier.weight(1f), label = { Text("com.ejemplo.banco") }, singleLine = true)
+                              TextButton({ protect(input) }) { Text("Agregar") }
+                          }
+                      }
+                      items(white, key = { "w$it" }) { pkg ->
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(pkg, Modifier.weight(1f))
+                              TextButton({ engine.whitelist.remove(pkg); refresh() }) { Text("Quitar") }
+                          }
+                      }
+                      item { Text("Apps instaladas", style = MaterialTheme.typography.titleMedium) }
+                      items(apps, key = { it.pkg }) { app ->
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Checkbox(app.pkg in selected, { on -> selected = if (on) selected + app.pkg else selected - app.pkg })
+                              Column(Modifier.weight(1f)) {
+                                  Text(app.label + if (app.stopped) " (detenida)" else "")
+                                  Text(app.pkg, style = MaterialTheme.typography.bodySmall)
+                                  Row {
+                                      TextButton({ protect(app.pkg) }) { Text("Proteger") }
+                                      TextButton({ engine.openSettings(app.pkg) }) { Text("Ajustes") }
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+              if (confirm) AlertDialog(
+                  onDismissRequest = { confirm = false },
+                  title = { Text("¿Detener ${chosen.size} apps?") },
+                  text = { Text("Dejarán de recibir notificaciones y alarmas hasta que las abras. ¿Ya protegiste banco y mensajería?") },
+                  confirmButton = {
+                      TextButton({
+                          confirm = false; busy = true
+                          scope.launch {
+                              try { message = engine.forceStop(chosen); selected = emptySet() }
+                              catch (e: Exception) { message = "Error: ${e.message}" }
+                              finally { busy = false; refresh() }
+                          }
+                      }) { Text("Detener") }
+                  },
+                  dismissButton = { TextButton({ confirm = false }) { Text("Cancelar") } }
+              )
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/java/com/opti/selectivo'
+          cat > 'proj/app/src/main/java/com/opti/selectivo/OptimizerEngine.kt' <<'FIN_ARCHIVO'
+          package com.opti.selectivo
+          import android.content.*
+          import android.content.pm.ApplicationInfo
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.IBinder
+          import android.provider.Settings
+          import android.provider.Telephony
+          import android.telecom.TelecomManager
+          import kotlinx.coroutines.*
+          import rikka.shizuku.Shizuku
+
+          data class AppEntry(val label: String, val pkg: String, val stopped: Boolean)
+          enum class Access { NOT_RUNNING, NO_PERMISSION, READY }
+
+          class OptimizerEngine(private val context: Context, val whitelist: WhitelistManager) {
+              private val pm = context.packageManager
+              private var shell: IShell? = null
+              private var pending: CompletableDeferred<IShell>? = null
+              private val args = Shizuku.UserServiceArgs(
+                  ComponentName(context.packageName, ShellService::class.java.name)
+              ).daemon(false).processNameSuffix("shell").version(1)
+
+              private val connection = object : ServiceConnection {
+                  override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                      if (binder == null || !binder.pingBinder()) return
+                      val s = IShell.Stub.asInterface(binder)
+                      shell = s
+                      pending?.complete(s)
+                  }
+                  override fun onServiceDisconnected(name: ComponentName?) { shell = null }
+              }
+
+              fun access(): Access = when {
+                  !Shizuku.pingBinder() || Shizuku.isPreV11() -> Access.NOT_RUNNING
+                  Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> Access.NO_PERMISSION
+                  else -> Access.READY
+              }
+
+              /** Protección fija, además de tu lista blanca: evita romper el teléfono. */
+              private fun essential(): Set<String> {
+                  val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+                  return setOfNotNull(
+                      context.packageName,
+                      "moe.shizuku.privileged.api",
+                      pm.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName,
+                      Settings.Secure.getString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)?.substringBefore('/'),
+                      Telephony.Sms.getDefaultSmsPackage(context),
+                      context.getSystemService(TelecomManager::class.java)?.defaultDialerPackage
+                  )
+              }
+
+              private fun isStopped(info: ApplicationInfo) = info.flags and ApplicationInfo.FLAG_STOPPED != 0
+
+              fun targets(): List<AppEntry> {
+                  val skip = essential() + whitelist.all()
+                  val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  return pm.queryIntentActivities(launcher, 0)
+                      .map { it.activityInfo.applicationInfo }
+                      .distinctBy { it.packageName }
+                      .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 && it.packageName !in skip }
+                      .map { AppEntry(pm.getApplicationLabel(it).toString(), it.packageName, isStopped(it)) }
+                      .sortedBy { it.label.lowercase() }
+              }
+
+              private suspend fun service(): IShell? {
+                  shell?.takeIf { it.asBinder().pingBinder() }?.let { return it }
+                  val d = CompletableDeferred<IShell>()
+                  pending = d
+                  Shizuku.bindUserService(args, connection)
+                  return withTimeoutOrNull(8000) { d.await() }
+              }
+
+              suspend fun forceStop(pkgs: List<String>): String {
+                  if (access() != Access.READY) return "Shizuku no está listo."
+                  val s = service() ?: return "No se pudo iniciar el servicio de Shizuku."
+                  var ok = 0
+                  val errors = mutableListOf<String>()
+                  for (pkg in pkgs) {
+                      // Se revisa otra vez justo antes de ejecutar.
+                      if (whitelist.contains(pkg) || pkg in essential()) continue
+                      try {
+                          val error = withContext(Dispatchers.IO) { s.forceStop(pkg) }
+                          if (error.isEmpty() && isStopped(pm.getApplicationInfo(pkg, 0))) ok++
+                          else errors += "$pkg: ${error.ifEmpty { "no quedó detenida" }}"
+                      } catch (e: Exception) {
+                          errors += "$pkg: ${e.message}"
+                      }
+                  }
+                  return "Detenidas y verificadas: $ok" + errors.joinToString("") { "\n$it" }
+              }
+
+              fun openSettings(pkg: String) {
+                  if (whitelist.contains(pkg)) return
+                  context.startActivity(
+                      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$pkg"))
+                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  )
+              }
+
+              fun close() {
+                  if (Shizuku.pingBinder()) runCatching { Shizuku.unbindUserService(args, connection, true) }
+              }
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/java/com/opti/selectivo'
+          cat > 'proj/app/src/main/java/com/opti/selectivo/ShellService.kt' <<'FIN_ARCHIVO'
+          package com.opti.selectivo
+          import kotlin.system.exitProcess
+
+          /** Corre en un proceso aparte, lanzado por Shizuku con identidad "shell" (ADB). */
+          class ShellService : IShell.Stub() {
+              override fun destroy() { exitProcess(0) }
+
+              override fun forceStop(pkg: String): String {
+                  val p = ProcessBuilder("am", "force-stop", "--user", "current", pkg)
+                      .redirectErrorStream(true).start()
+                  val out = p.inputStream.bufferedReader().readText().trim()
+                  val code = p.waitFor()
+                  return if (code == 0 && out.isEmpty()) "" else "código $code $out"
+              }
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/app/src/main/java/com/opti/selectivo'
+          cat > 'proj/app/src/main/java/com/opti/selectivo/WhitelistManager.kt' <<'FIN_ARCHIVO'
+          package com.opti.selectivo
+          import android.content.Context
+
+          class WhitelistManager(context: Context) {
+              private val prefs = context.getSharedPreferences("whitelist", Context.MODE_PRIVATE)
+              private val valid = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+$")
+
+              fun all(): Set<String> = prefs.getStringSet("pkgs", emptySet())!!.toSet()
+              fun contains(pkg: String) = pkg in all()
+              fun add(pkg: String): Boolean {
+                  val p = pkg.trim()
+                  if (!valid.matches(p)) return false
+                  return prefs.edit().putStringSet("pkgs", all() + p).commit()
+              }
+              fun remove(pkg: String) { prefs.edit().putStringSet("pkgs", all() - pkg).commit() }
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/.'
+          cat > 'proj/build.gradle.kts' <<'FIN_ARCHIVO'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false
+          }
+          FIN_ARCHIVO
+          mkdir -p 'proj/gradle/wrapper'
+          cat > 'proj/gradle/wrapper/gradle-wrapper.properties' <<'FIN_ARCHIVO'
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+          FIN_ARCHIVO
+          mkdir -p 'proj/.'
+          cat > 'proj/gradle.properties' <<'FIN_ARCHIVO'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          FIN_ARCHIVO
+          mkdir -p 'proj/.'
+          cat > 'proj/settings.gradle.kts' <<'FIN_ARCHIVO'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "OptimizadorSelectivo"
+          include(":app")
+          FIN_ARCHIVO
+      - name: Compilar
+        run: gradle -p proj assembleDebug
+      - uses: actions/upload-ar
